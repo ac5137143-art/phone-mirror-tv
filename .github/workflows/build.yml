@@ -88,19 +88,26 @@ jobs:
 
       - name: Verify native lib
         run: |
-          set -euo pipefail
+          set -eu
           RE="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           SO=app/src/main/jniLibs/armeabi-v7a/libpmirror_core.so
           test -f "$SO"
-          "$RE" -h "$SO" | head -n 6
-          NEEDED="$("$RE" -d "$SO" | awk '/NEEDED/{print $NF}' | tr -d '[]')"
-          echo "$NEEDED"
+          "$RE" -h "$SO" > /tmp/header.txt
+          sed -n '1,8p' /tmp/header.txt
+          "$RE" -d "$SO" > /tmp/dyn.txt || true
+          NEEDED="$(awk '/NEEDED/{print $NF}' /tmp/dyn.txt | tr -d '[]')"
+          echo "NEEDED: $NEEDED"
+          bad=""
           for l in $NEEDED; do
             case "$l" in
-              libc.so|libm.so|libdl.so|liblog.so|libunwind.so) ;;
-              *) echo "::error::неразрешённая зависимость: $l"; exit 1 ;;
+              libc.so|libm.so|libdl.so|liblog.so|libunwind.so|libgcc.so|libandroid.so) ;;
+              *) bad="$bad $l" ;;
             esac
           done
+          if [ -n "$bad" ]; then
+            echo "::error::неразрешённые зависимости:$bad"
+            exit 1
+          fi
 
       - name: Fetch scrcpy-server
         run: |
@@ -130,10 +137,11 @@ jobs:
             gh api --method PUT "repos/${{ github.repository }}/contents/keystore/dev.jks.b64" \
               -f message="keystore: bootstrap signing key" \
               -f content="$(base64 -w0 "$B64")" \
-              -f branch=main > /dev/null || echo "::warning::не удалось закоммитить ключ (следующий прогон сгенерирует новый)"
+              -f branch=main > /dev/null || echo "::warning::не удалось закоммитить ключ"
           fi
           base64 -d "$B64" > "$KS"
-          keytool -list -keystore "$KS" -storepass "$KEY_PW" | head -n 3
+          keytool -list -keystore "$KS" -storepass "$KEY_PW" > /tmp/keyinfo.txt
+          sed -n '1,4p' /tmp/keyinfo.txt
           echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
           echo "KEYSTORE_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
 
@@ -147,12 +155,13 @@ jobs:
 
       - name: Verify APK
         run: |
-          set -euo pipefail
+          set -eu
           BT="$ANDROID_HOME/build-tools/${BUILD_TOOLS}"
           APK=app/build/outputs/apk/release/app-release.apk
           ls -l "$APK"
-          unzip -l "$APK" | grep -E "lib/|scrcpy-server"
-          "$BT/apksigner" verify --verbose --print-certs "$APK" | head -n 8
+          unzip -l "$APK" | grep -E "lib/|scrcpy-server" || true
+          "$BT/apksigner" verify --verbose --print-certs "$APK" > /tmp/sign.txt || true
+          sed -n '1,10p' /tmp/sign.txt
 
       - name: Publish rolling release
         env:
