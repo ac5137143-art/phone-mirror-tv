@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
@@ -15,6 +16,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -28,6 +30,19 @@ class MirrorService : Service() {
 
     companion object {
         const val ACTION_STOP = "dev.pmirror.action.STOP"
+        const val ACTION_RESTART = "dev.pmirror.action.RESTART"
+        const val PREFS = "pmirror"
+        const val K_MAX_SIZE = "maxSize"
+        const val K_MAX_FPS = "maxFps"
+        const val K_BITRATE = "bitRate"
+        const val K_SCREEN_OFF = "screenOffAtStart"
+        const val K_AUTOSTART = "autostart"
+        const val K_WIN_X = "winX"
+        const val K_WIN_Y = "winY"
+        const val K_WIN_W = "winW"
+        const val K_WIN_H = "winH"
+        const val K_FULLSCREEN = "fullscreen"
+
         private const val CHANNEL = "pmirror"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "pmirror"
@@ -35,10 +50,12 @@ class MirrorService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
+    private lateinit var prefs: SharedPreferences
     private var overlay: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
     private var surfaceView: SurfaceView? = null
     private var status: TextView? = null
+    private var kbButton: TextView? = null
     private var control: ControlWriter? = null
     private var player: Player? = null
     private var videoStream: FileInputStream? = null
@@ -46,8 +63,7 @@ class MirrorService : Service() {
     private var ctrlPfd: ParcelFileDescriptor? = null
     private var screenOff = false
     private var fullscreen = false
-    private var savedW = 0
-    private var savedH = 0
+    private var kbToPhone = false
     private var connecting = false
     private var baseX = 0
     private var baseY = 0
@@ -59,13 +75,23 @@ class MirrorService : Service() {
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         foregroundNotice()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RESTART -> {
+                stopPipeline()
+                overlay?.let { runCatching { wm.removeView(it) } }
+                overlay = null
+                fullscreen = false
+                kbToPhone = false
+            }
         }
         if (overlay == null) buildOverlay()
         return START_STICKY
@@ -73,13 +99,7 @@ class MirrorService : Service() {
 
     override fun onDestroy() {
         stopPipeline()
-        overlay?.let {
-            try {
-                wm.removeView(it)
-            } catch (t: Throwable) {
-                Log.w(TAG, "removeView: $t")
-            }
-        }
+        overlay?.let { runCatching { wm.removeView(it) } }
         overlay = null
         super.onDestroy()
     }
@@ -127,6 +147,9 @@ class MirrorService : Service() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xF0121212.toInt())
             setPadding(8, 8, 8, 8)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnKeyListener { _, _, event -> onKey(event) }
         }
 
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -137,6 +160,8 @@ class MirrorService : Service() {
             setPadding(8, 6, 8, 6)
         }
         header.addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        kbButton = glyphButton("\u2328") { toggleKeyboard() }
+        header.addView(kbButton)
         header.addView(glyphButton("\u26F6") { toggleFullscreen() })
         header.addView(glyphButton("\u23FB") { toggleScreenOff() })
         header.addView(glyphButton("\u2715") { stopSelf() })
@@ -174,21 +199,39 @@ class MirrorService : Service() {
         handle.setOnTouchListener { _, event -> onResizeTouch(event) }
         header.setOnTouchListener { _, event -> onDragTouch(event) }
 
+        val savedW = prefs.getInt(K_WIN_W, (dm.widthPixels * 0.35f).toInt())
+        val savedH = prefs.getInt(K_WIN_H, (dm.heightPixels * 0.75f).toInt())
+
         @Suppress("DEPRECATION")
         val p = WindowManager.LayoutParams(
-            (dm.widthPixels * 0.35f).toInt(),
-            (dm.heightPixels * 0.75f).toInt(),
+            savedW,
+            savedH,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 40
+            x = prefs.getInt(K_WIN_X, 40)
+            y = prefs.getInt(K_WIN_Y, 40)
         }
         params = p
         wm.addView(root, p)
         overlay = root
+
+        if (prefs.getBoolean(K_FULLSCREEN, false)) toggleFullscreen()
+    }
+
+    private fun saveGeometry() {
+        val p = params ?: return
+        prefs.edit()
+            .putInt(K_WIN_X, p.x)
+            .putInt(K_WIN_Y, p.y)
+            .putInt(K_WIN_W, p.width)
+            .putInt(K_WIN_H, p.height)
+            .putBoolean(K_FULLSCREEN, fullscreen)
+            .apply()
     }
 
     private fun onDragTouch(event: MotionEvent): Boolean {
@@ -207,6 +250,7 @@ class MirrorService : Service() {
                     updateLayout()
                 }
             }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> saveGeometry()
         }
         return true
     }
@@ -227,6 +271,7 @@ class MirrorService : Service() {
                     updateLayout()
                 }
             }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> saveGeometry()
         }
         return true
     }
@@ -234,11 +279,7 @@ class MirrorService : Service() {
     private fun updateLayout() {
         val p = params ?: return
         val view = overlay ?: return
-        try {
-            wm.updateViewLayout(view, p)
-        } catch (t: Throwable) {
-            Log.w(TAG, "updateViewLayout: $t")
-        }
+        runCatching { wm.updateViewLayout(view, p) }
     }
 
     private fun onVideoTouch(event: MotionEvent): Boolean {
@@ -258,21 +299,48 @@ class MirrorService : Service() {
         return true
     }
 
+    /** Одна кнопка: клавиатура/мышь уходят в телефон или возвращаются к приставке. */
+    private fun toggleKeyboard() {
+        val p = params ?: return
+        kbToPhone = !kbToPhone
+        p.flags = if (kbToPhone)
+            p.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        else
+            p.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        updateLayout()
+        val root = overlay
+        if (kbToPhone) root?.requestFocus() else root?.clearFocus()
+        kbButton?.text = if (kbToPhone) "\u2328\u2192" else "\u2328"
+        log(if (kbToPhone) "клавиатура → телефон (Esc — назад к приставке)" else "клавиатура → приставка")
+    }
+
+    private fun onKey(event: KeyEvent): Boolean {
+        if (!kbToPhone) return false
+        val c = control ?: return false
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (event.action == KeyEvent.ACTION_UP) toggleKeyboard()
+            return true
+        }
+        c.key(event.action, event.keyCode, event.repeatCount, event.metaState)
+        return true
+    }
+
     private fun toggleFullscreen() {
         val p = params ?: return
         if (!fullscreen) {
-            savedW = p.width
-            savedH = p.height
             p.width = WindowManager.LayoutParams.MATCH_PARENT
             p.height = WindowManager.LayoutParams.MATCH_PARENT
             p.x = 0
             p.y = 0
         } else {
-            p.width = savedW
-            p.height = savedH
+            p.width = prefs.getInt(K_WIN_W, (resources.displayMetrics.widthPixels * 0.35f).toInt())
+            p.height = prefs.getInt(K_WIN_H, (resources.displayMetrics.heightPixels * 0.75f).toInt())
+            p.x = prefs.getInt(K_WIN_X, 40)
+            p.y = prefs.getInt(K_WIN_Y, 40)
         }
         fullscreen = !fullscreen
         updateLayout()
+        if (!fullscreen) saveGeometry()
     }
 
     private fun toggleScreenOff() {
@@ -297,8 +365,11 @@ class MirrorService : Service() {
                 log(Adb.ensureServer())
                 val jar = assets.open("scrcpy-server.jar").use { it.readBytes() }
                 val scid = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
-                log("запускаю scrcpy-server " + Core.SERVER_VERSION)
-                val fds = Core.start(jar, scid)
+                val maxSize = prefs.getInt(K_MAX_SIZE, 1600)
+                val maxFps = prefs.getInt(K_MAX_FPS, 60)
+                val bitRate = prefs.getInt(K_BITRATE, 24000000)
+                log("scrcpy-server $maxSize / $maxFps fps / " + (bitRate / 1000000) + " Мбит")
+                val fds = Core.start(jar, scid, maxSize, maxFps, bitRate)
                 val vp = ParcelFileDescriptor.adoptFd(fds[0])
                 val cp = ParcelFileDescriptor.adoptFd(fds[1])
                 videoPfd = vp
@@ -314,6 +385,11 @@ class MirrorService : Service() {
                     pl.onInfo = { message -> log(message) }
                     player = pl
                     pl.start()
+                    if (prefs.getBoolean(K_SCREEN_OFF, false)) {
+                        control?.screenPower(0)
+                        screenOff = true
+                        log("экран телефона погашен")
+                    }
                 }
             } catch (t: Throwable) {
                 log("ошибка: " + (t.message ?: t.toString()))
@@ -326,23 +402,11 @@ class MirrorService : Service() {
     private fun stopPipeline() {
         player?.stop()
         player = null
-        try {
-            videoStream?.close()
-        } catch (t: Throwable) {
-            Log.w(TAG, "close video: $t")
-        }
+        runCatching { videoStream?.close() }
         videoStream = null
         control = null
-        try {
-            videoPfd?.close()
-        } catch (t: Throwable) {
-            Log.w(TAG, "close video pfd: $t")
-        }
-        try {
-            ctrlPfd?.close()
-        } catch (t: Throwable) {
-            Log.w(TAG, "close control pfd: $t")
-        }
+        runCatching { videoPfd?.close() }
+        runCatching { ctrlPfd?.close() }
         videoPfd = null
         ctrlPfd = null
     }
