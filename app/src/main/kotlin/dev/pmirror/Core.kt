@@ -118,11 +118,26 @@ class ControlWriter(private val out: OutputStream) {
         key(1, keycode, 0, 0)
     }
 
+    /** TEXT-сообщение понимает только символы, которые есть в Virtual.kcm (ASCII). */
     @Synchronized
     fun text(text: String) {
         val bytes = text.toByteArray(Charsets.UTF_8)
         val b = ByteBuffer.allocate(5 + bytes.size).order(ByteOrder.BIG_ENDIAN)
         b.put(1)
+        b.putInt(bytes.size)
+        b.put(bytes)
+        out.write(b.array())
+        out.flush()
+    }
+
+    /** Универсальный путь для кириллицы: кладём в буфер обмена телефона и сразу вставляем. */
+    @Synchronized
+    fun clipboard(text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val b = ByteBuffer.allocate(14 + bytes.size).order(ByteOrder.BIG_ENDIAN)
+        b.put(9)
+        b.putLong(System.currentTimeMillis())
+        b.put(1) // paste = true
         b.putInt(bytes.size)
         b.put(bytes)
         out.write(b.array())
@@ -152,7 +167,7 @@ class ControlWriter(private val out: OutputStream) {
     }
 }
 
-/** Приём видеопотока и подача в аппаратный H.264 декодер (минимум лишнего). */
+/** Приём видеопотока и подача в аппаратный H.264 декодер. */
 class Player(private val input: InputStream, private val surface: Surface) {
 
     @Volatile private var running = true
@@ -205,7 +220,6 @@ class Player(private val input: InputStream, private val surface: Surface) {
 
     private fun loop() {
         try {
-            // видео-поток важнее всего остального — иначе на 4 ядрах растёт задержка
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val hdr = ByteArray(12)
             while (running) {
@@ -239,7 +253,7 @@ class Player(private val input: InputStream, private val surface: Surface) {
     private fun recreate(w: Int, h: Int) {
         releaseCodec()
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 256 * 1024)
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1 shl 20)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
             runCatching { format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60) }
@@ -255,27 +269,25 @@ class Player(private val input: InputStream, private val surface: Surface) {
         onInfo?.invoke("кадр " + w + "x" + h)
     }
 
+    /** Пакеты НЕ дропаем: пропуск NAL ломает поток и даёт артефакты. */
     private fun feed(data: ByteArray, size: Int, pts: Long, config: Boolean, key: Boolean) {
         val c = codec ?: return
         var index = -1
-        var tries = 0
-        while (index < 0 && tries < 5) {
-            index = c.dequeueInputBuffer(8000)
-            tries++
+        while (index < 0 && running) {
+            if (codec !== c) return
+            index = c.dequeueInputBuffer(10000)
         }
-        if (index >= 0) {
-            val ib = c.getInputBuffer(index)
-            if (ib != null) {
-                ib.clear()
-                ib.put(data, 0, size)
-                val flags = when {
-                    config -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                    key -> MediaCodec.BUFFER_FLAG_KEY_FRAME
-                    else -> 0
-                }
-                c.queueInputBuffer(index, 0, size, if (config) 0L else pts, flags)
-            }
+        if (index < 0) return
+        val ib = c.getInputBuffer(index) ?: return
+        if (ib.capacity() < size) return
+        ib.clear()
+        ib.put(data, 0, size)
+        val flags = when {
+            config -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+            key -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+            else -> 0
         }
+        c.queueInputBuffer(index, 0, size, if (config) 0L else pts, flags)
         drain()
     }
 
