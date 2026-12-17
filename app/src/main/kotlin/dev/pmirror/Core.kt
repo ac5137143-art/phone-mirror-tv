@@ -2,6 +2,7 @@ package dev.pmirror
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.view.Surface
 import java.io.InputStream
 import java.io.OutputStream
@@ -15,7 +16,11 @@ class Core {
         const val SERVER_VERSION = "5.1"
         const val PORT = 27183
 
-        @JvmStatic private external fun startNative(jar: ByteArray, port: Int, scid: Int): IntArray?
+        @JvmStatic
+        private external fun startNative(
+            jar: ByteArray, port: Int, scid: Int, maxSize: Int, maxFps: Int, bitRate: Int
+        ): IntArray?
+
         @JvmStatic private external fun lastErrorNative(): String
 
         init {
@@ -23,8 +28,9 @@ class Core {
         }
 
         /** @return intArrayOf(videoFd, controlFd) */
-        fun start(jar: ByteArray, scid: Int): IntArray =
-            startNative(jar, PORT, scid) ?: error("adb: " + lastErrorNative())
+        fun start(jar: ByteArray, scid: Int, maxSize: Int, maxFps: Int, bitRate: Int): IntArray =
+            startNative(jar, PORT, scid, maxSize, maxFps, bitRate)
+                ?: error("adb: " + lastErrorNative())
     }
 }
 
@@ -143,8 +149,7 @@ class ControlWriter(private val out: OutputStream) {
 
 /**
  * Приём видеопотока и подача его в аппаратный H.264 декодер.
- * Rust уже съел 1 пустой байт, 64 байта имени и "h264"; здесь — только пакеты:
- * 12-байтный заголовок (big-endian: флаги+PTS, размер) и payload с готовым Annex-B.
+ * Rust уже съел 1 байт, 64 байта имени и "h264"; здесь — только пакеты.
  */
 class Player(private val input: InputStream, private val surface: Surface) {
 
@@ -209,7 +214,6 @@ class Player(private val input: InputStream, private val surface: Surface) {
             while (running) {
                 readFully(hdr)
                 if ((hdr[0].toInt() and 0x80) != 0) {
-                    // session packet: 0x80 00 00 0R + width + height
                     val b = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
                     val w = b.getInt(4)
                     val h = b.getInt(8)
@@ -240,6 +244,19 @@ class Player(private val input: InputStream, private val surface: Surface) {
         releaseCodec()
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1 shl 20)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            // realtime-приоритет и частота — снижают задержку на слабых SoC
+            try {
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            } catch (t: Throwable) {
+                // необязательный ключ
+            }
+            try {
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60)
+            } catch (t: Throwable) {
+                // необязательный ключ
+            }
+        }
         val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         c.configure(format, surface, null, 0)
         c.start()
@@ -278,12 +295,15 @@ class Player(private val input: InputStream, private val surface: Surface) {
         while (true) {
             val index = c.dequeueOutputBuffer(info, 0)
             if (index >= 0) {
+                // рендерим сразу, без задержки на буферизацию
                 c.releaseOutputBuffer(index, true)
                 frames++
-                if (frames == 30) {
+                if (frames % 120 == 0) {
                     val ms = System.currentTimeMillis() - windowStart
-                    val fps = if (ms > 0) 30 * 1000 / ms else 0
-                    onInfo?.invoke("поток идёт, ~$fps fps, " + width + "x" + height)
+                    val fps = if (ms > 0) frames * 1000L / ms else 0L
+                    onInfo?.invoke(
+                        "поток идёт: " + fps + " fps, " + width + "x" + height
+                    )
                 }
             } else {
                 break
