@@ -13,6 +13,7 @@ concurrency:
 
 permissions:
   contents: write
+  issues: write
 
 env:
   JAVA_VERSION: '17'
@@ -151,7 +152,41 @@ jobs:
           gradle-version: ${{ env.GRADLE_VERSION }}
 
       - name: Build APK
-        run: gradle :app:assembleRelease --stacktrace
+        id: build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --stacktrace > /tmp/build.log 2>&1
+          rc=$?
+          tail -n 5 /tmp/build.log
+          exit $rc
+
+      - name: Report build failure to issue
+        if: steps.build.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          {
+            echo "build #${GITHUB_RUN_NUMBER}, commit ${GITHUB_SHA::7}"
+            echo ''
+            echo '```'
+            grep -nE '^e: |error:|FAILURE|Execution failed|Caused by|What went wrong' /tmp/build.log | tail -n 80 || true
+            echo '--- tail ---'
+            tail -n 80 /tmp/build.log || true
+            echo '```'
+          } > /tmp/body.md
+          TITLE="CI: build log"
+          NUM=$(gh issue list --state open --json number,title --jq ".[] | select(.title==\"$TITLE\") | .number" | sed -n '1p')
+          if [ -n "$NUM" ]; then
+            gh issue comment "$NUM" --body-file /tmp/body.md
+          else
+            gh issue create --title "$TITLE" --body-file /tmp/body.md
+          fi
+
+      - name: Stop on build error
+        if: steps.build.outcome != 'success'
+        run: exit 1
 
       - name: Verify APK
         run: |
