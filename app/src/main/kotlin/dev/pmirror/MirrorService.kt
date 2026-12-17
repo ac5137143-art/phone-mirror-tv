@@ -46,11 +46,24 @@ class MirrorService : Service() {
         const val K_WIN_W = "winW"
         const val K_WIN_H = "winH"
         const val K_FULLSCREEN = "fullscreen"
+        const val K_LAYOUT_RU = "layoutRu"
 
         private const val CHANNEL = "pmirror"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "pmirror"
         private const val HEADER_TIMEOUT_MS = 6000L
+        private const val MENU_SIZE = 44
+
+        /** ЙЦУКЕН: латинская клавиша → кириллица (позиция на клавиатуре). */
+        private val RU_LAYOUT: Map<Char, Char> = mapOf(
+            'q' to 'й', 'w' to 'ц', 'e' to 'у', 'r' to 'к', 't' to 'е', 'y' to 'н',
+            'u' to 'г', 'i' to 'ш', 'o' to 'щ', 'p' to 'з', '[' to 'х', ']' to 'ъ',
+            'a' to 'ф', 's' to 'ы', 'd' to 'в', 'f' to 'а', 'g' to 'п', 'h' to 'р',
+            'j' to 'о', 'k' to 'л', 'l' to 'д', ';' to 'ж', '\'' to 'э',
+            'z' to 'я', 'x' to 'ч', 'c' to 'с', 'v' to 'м', 'b' to 'и', 'n' to 'т',
+            'm' to 'ь', ',' to 'б', '.' to 'ю', '`' to 'ё', '/' to '.', '&' to '?',
+            '@' to '"', '#' to '№', '$' to ';', '^' to ':', ':' to 'Ж', '"' to 'Э'
+        )
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -63,6 +76,7 @@ class MirrorService : Service() {
     private var surfaceView: SurfaceView? = null
     private var status: TextView? = null
     private var kbButton: TextView? = null
+    private var layoutButton: TextView? = null
     private var control: ControlWriter? = null
     private var player: Player? = null
     private var videoStream: FileInputStream? = null
@@ -71,6 +85,7 @@ class MirrorService : Service() {
     private var screenOff = false
     private var fullscreen = false
     private var kbToPhone = false
+    private var ruLayout = false
     private var connecting = false
     private var baseX = 0
     private var baseY = 0
@@ -85,6 +100,7 @@ class MirrorService : Service() {
         super.onCreate()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        ruLayout = prefs.getBoolean(K_LAYOUT_RU, false)
         foregroundNotice()
     }
 
@@ -135,15 +151,14 @@ class MirrorService : Service() {
         startForeground(NOTIFICATION_ID, notification)
     }
 
-    private fun chip(text: String, size: Int, action: () -> Unit): TextView =
+    private fun chip(text: String, action: () -> Unit): TextView =
         TextView(this).apply {
             this.text = text
-            textSize = 14f
+            textSize = 13f
             setTextColor(Color.WHITE)
-            setPadding(14, 4, 14, 4)
+            setPadding(10, 4, 10, 4)
             isClickable = true
             setOnClickListener { action() }
-            layoutParams = FrameLayout.LayoutParams(size, size)
         }
 
     private fun buildOverlay() {
@@ -161,7 +176,6 @@ class MirrorService : Service() {
             setOnKeyListener { _, _, event -> onKey(event) }
         }
 
-        // видео на всю площадь окна — шапка больше не отнимает высоту
         val sv = SurfaceView(this)
         surfaceView = sv
         root.addView(sv, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -177,7 +191,6 @@ class MirrorService : Service() {
         sv.setOnTouchListener { _, event -> onVideoTouch(event) }
         sv.setOnGenericMotionListener { _, event -> onGenericMotion(event) }
 
-        // ручка ресайза
         val handle = TextView(this).apply {
             text = "\u25E2"
             textSize = 16f
@@ -190,11 +203,25 @@ class MirrorService : Service() {
         root.addView(handle, handleParams)
         handle.setOnTouchListener { _, event -> onResizeTouch(event) }
 
-        // плавающая шапка
+        // всегда видимая кнопка меню — её не убрать с экрана никакими действиями
+        val menu = TextView(this).apply {
+            text = "\u2261"
+            textSize = 22f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC202020.toInt())
+            gravity = Gravity.CENTER
+            isClickable = true
+            setOnClickListener { setHeaderVisible(header?.visibility != View.VISIBLE) }
+        }
+        val menuParams = FrameLayout.LayoutParams(MENU_SIZE, MENU_SIZE, Gravity.TOP or Gravity.END)
+        menuParams.setMargins(0, 2, 2, 0)
+        root.addView(menu, menuParams)
+        menuButton = menu
+
         val hdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xCC101010.toInt())
-            setPadding(4, 2, 4, 2)
+            setPadding(2, 2, 2, 2)
         }
         status = TextView(this).apply {
             text = "подключаюсь…"
@@ -205,31 +232,18 @@ class MirrorService : Service() {
             setPadding(6, 2, 6, 2)
         }
         hdr.addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        kbButton = chip("\u2328", 40) { toggleKeyboard() }
+        kbButton = chip("\u2328") { toggleKeyboard() }
         hdr.addView(kbButton)
-        hdr.addView(chip("\u26F6", 40) { toggleFullscreen() })
-        hdr.addView(chip("\u23FB", 40) { toggleScreenOff() })
-        hdr.addView(chip("\u2715", 40) { stopSelf() })
+        layoutButton = chip(if (ruLayout) "РУС" else "ENG") { toggleLayout() }
+        hdr.addView(layoutButton)
+        hdr.addView(chip("\u26F6") { toggleFullscreen() })
+        hdr.addView(chip("\u23FB") { toggleScreenOff() })
+        hdr.addView(chip("\u2715") { stopSelf() })
         hdr.setOnTouchListener { _, event -> onDragTouch(event) }
         val hdrParams = FrameLayout.LayoutParams(MATCH, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+        hdrParams.setMargins(0, 0, MENU_SIZE + 4, 0)
         root.addView(hdr, hdrParams)
         header = hdr
-
-        // кнопка вызова меню (видна, когда шапка спрятана)
-        val menu = TextView(this).apply {
-            text = "\u2261"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0x88101010.toInt())
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            isClickable = true
-            setOnClickListener { setHeaderVisible(true) }
-        }
-        val menuParams = FrameLayout.LayoutParams(40, 40, Gravity.TOP or Gravity.END)
-        menuParams.setMargins(0, 4, 4, 0)
-        root.addView(menu, menuParams)
-        menuButton = menu
 
         val savedW = prefs.getInt(K_WIN_W, (dm.widthPixels * 0.35f).toInt())
         val savedH = prefs.getInt(K_WIN_H, (dm.heightPixels * 0.75f).toInt())
@@ -257,7 +271,6 @@ class MirrorService : Service() {
 
     private fun setHeaderVisible(visible: Boolean) {
         header?.visibility = if (visible) View.VISIBLE else View.GONE
-        menuButton?.visibility = if (visible) View.GONE else View.VISIBLE
         main.removeCallbacks(hideHeader)
         if (visible) main.postDelayed(hideHeader, HEADER_TIMEOUT_MS)
     }
@@ -338,11 +351,10 @@ class MirrorService : Service() {
         return intArrayOf(x, y)
     }
 
-    /** Мышь по видео = палец на телефоне: клик, перетаскивание (свайп), правая = Назад, средняя = Домой. */
     private fun onVideoTouch(event: MotionEvent): Boolean {
         val c = control ?: return true
-        val (tw, th) = videoSize().let { it[0] to it[1] }
-        val pos = toDevice(event, tw, th)
+        val size = videoSize()
+        val pos = toDevice(event, size[0], size[1])
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (event.buttonState and MotionEvent.BUTTON_SECONDARY != 0) {
@@ -353,15 +365,22 @@ class MirrorService : Service() {
                     c.tapKey(Core.KEYCODE_HOME)
                     return true
                 }
-                c.touch(0, 0, pos[0], pos[1], tw, th, 0xFFFF, 1, 1)
+                if (screenOff) {
+                    // экран телефона погашен — первое касание просто включает его
+                    c.screenPower(2)
+                    screenOff = false
+                    log("экран телефона включён")
+                    return true
+                }
+                c.touch(0, 0, pos[0], pos[1], size[0], size[1], 0xFFFF, 1, 1)
             }
-            MotionEvent.ACTION_MOVE -> c.touch(2, 0, pos[0], pos[1], tw, th, 0xFFFF, 0, 1)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> c.touch(1, 0, pos[0], pos[1], tw, th, 0, 0, 0)
+            MotionEvent.ACTION_MOVE -> c.touch(2, 0, pos[0], pos[1], size[0], size[1], 0xFFFF, 0, 1)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                c.touch(1, 0, pos[0], pos[1], size[0], size[1], 0, 0, 0)
         }
         return true
     }
 
-    /** Колесо мыши = прокрутка на телефоне. */
     private fun onGenericMotion(event: MotionEvent): Boolean {
         val c = control ?: return false
         if (event.actionMasked != MotionEvent.ACTION_SCROLL) return false
@@ -370,14 +389,10 @@ class MirrorService : Service() {
         if (v == 0f && h == 0f) return false
         val size = videoSize()
         val pos = toDevice(event, size[0], size[1])
-        c.scroll(
-            pos[0], pos[1], size[0], size[1],
-            -h.roundToInt(), -v.roundToInt(), 0
-        )
+        c.scroll(pos[0], pos[1], size[0], size[1], -h.roundToInt(), -v.roundToInt(), 0)
         return true
     }
 
-    /** Одна кнопка: клавиатура/пульт уходят в телефон или возвращаются к приставке. */
     private fun toggleKeyboard() {
         val p = params ?: return
         kbToPhone = !kbToPhone
@@ -389,21 +404,46 @@ class MirrorService : Service() {
         val root = overlay
         if (kbToPhone) root?.requestFocus() else root?.clearFocus()
         kbButton?.text = if (kbToPhone) "\u2328\u2192" else "\u2328"
-        log(if (kbToPhone) "клавиатура → телефон (Esc — назад)" else "клавиатура → приставка")
+        log(if (kbToPhone) "клавиатура → телефон (F11 меню, Esc назад)" else "клавиатура → приставка")
+        setHeaderVisible(true)
+    }
+
+    private fun toggleLayout() {
+        ruLayout = !ruLayout
+        prefs.edit().putBoolean(K_LAYOUT_RU, ruLayout).apply()
+        layoutButton?.text = if (ruLayout) "РУС" else "ENG"
+        log(if (ruLayout) "раскладка РУС (ЙЦУКЕН)" else "раскладка ENG")
         setHeaderVisible(true)
     }
 
     private fun onKey(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_F11) {
+            if (event.action == KeyEvent.ACTION_UP) setHeaderVisible(header?.visibility != View.VISIBLE)
+            return true
+        }
         if (!kbToPhone) return false
         val c = control ?: return false
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
             if (event.action == KeyEvent.ACTION_UP) toggleKeyboard()
             return true
         }
-        c.key(event.action, event.keyCode, event.repeatCount, event.metaState)
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            Log.i(TAG, "клавиша " + event.keyCode + " → телефон")
+
+        val uni = event.getUnicodeChar(event.metaState)
+        if (uni >= 32) {
+            // печатаемый символ → INJECT_TEXT (так работает и кириллица)
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                var ch = uni.toChar()
+                if (ruLayout) {
+                    val lower = ch.lowercaseChar()
+                    val mapped = RU_LAYOUT[lower]
+                    if (mapped != null) ch = if (ch.isUpperCase()) mapped.uppercaseChar() else mapped
+                }
+                c.text(ch.toString())
+            }
+            return true
         }
+
+        c.key(event.action, event.keyCode, event.repeatCount, event.metaState)
         return true
     }
 
@@ -430,15 +470,13 @@ class MirrorService : Service() {
         val c = control ?: return
         screenOff = !screenOff
         c.screenPower(if (screenOff) 0 else 2)
-        log(if (screenOff) "экран телефона погашен" else "экран телефона включён")
+        log(if (screenOff) "экран телефона погашен (тап по видео включит)" else "экран телефона включён")
         setHeaderVisible(true)
     }
 
     private fun log(message: String) {
         Log.i(TAG, message)
-        main.post {
-            status?.text = message
-        }
+        main.post { status?.text = message }
     }
 
     private fun startPipeline() {
