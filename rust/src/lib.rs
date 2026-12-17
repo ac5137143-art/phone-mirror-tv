@@ -1,13 +1,9 @@
-//! Ядро phone-mirror-tv.
-//!
-//! adb-клиент к локальному серверу (127.0.0.1:5037), push scrcpy-server,
-//! forward, запуск сервера и возврат двух fd (видео + управление).
+//! Ядро phone-mirror-tv: adb-клиент, push scrcpy-server, forward, запуск сервера.
 //!
 //! Протокол проверен на живом устройстве (Android 15, scrcpy-server 5.1):
-//!   push: SEND принимает путь в виде "<path>,<mode>" (иначе "missing , in ID_SEND_V1")
+//!   push: SEND принимает путь "<path>,<mode>" (иначе "missing , in ID_SEND_V1")
 //!   forward: host-serial:<serial>:forward:tcp:PORT;localabstract:scrcpy_<scid>
-//!   video socket: 1 пустой байт, затем (после подключения control) 64 байта имени
-//!   устройства и u32 "h264"; дальше 12-байтные заголовки пакетов (big-endian).
+//!   видео: 1 пустой байт -> (после control) 64 байта имени -> u32 "h264" -> пакеты
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -131,9 +127,7 @@ fn push(serial: &str, data: &[u8], dest: &str) -> std::io::Result<()> {
     request(&mut s, "sync:")?;
     read_status(&mut s)?;
 
-    // adbd на Android 11+ требует "<path>,<mode>" для SEND.
-    let path = format!("{},", dest);
-    let mut spec = path.into_bytes();
+    let mut spec = format!("{dest},").into_bytes();
     spec.extend_from_slice(SERVER_MODE.to_string().as_bytes());
 
     s.write_all(b"SEND")?;
@@ -154,8 +148,8 @@ fn push(serial: &str, data: &[u8], dest: &str) -> std::io::Result<()> {
     if &status != b"OKAY" {
         let mut len = [0u8; 4];
         let _ = s.read_exact(&mut len);
-        let n = u32::from_le_bytes(len) as usize;
-        let mut msg = vec![0u8; n.min(512)];
+        let n = (u32::from_le_bytes(len) as usize).min(512);
+        let mut msg = vec![0u8; n];
         let _ = s.read_exact(&mut msg);
         return Err(fail(format!(
             "push сервера не удался: {}",
@@ -187,8 +181,6 @@ fn shell(serial: &str, cmd: &str) -> std::io::Result<TcpStream> {
     Ok(s)
 }
 
-/// В режиме forward сервер сначала отдаёт один пустой байт; имя устройства и
-/// кодек приходят на видео-сокет только после подключения control-сокета.
 fn open_video(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
     let start = Instant::now();
     loop {
@@ -210,12 +202,37 @@ fn open_video(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
     }
 }
 
+fn connect_control(port: u16) -> std::io::Result<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => {
+                s.set_nodelay(true)?;
+                return Ok(s);
+            }
+            Err(e) => {
+                if Instant::now() > deadline {
+                    return Err(fail(format!("control socket не открылся: {e}")));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 fn read_exact_timeout(s: &mut TcpStream, buf: &mut [u8], secs: u64) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(secs)))?;
     s.read_exact(buf)
 }
 
-fn start_impl(jar: &[u8], port: u16, scid: i32) -> std::io::Result<(i32, i32)> {
+fn start_impl(
+    jar: &[u8],
+    port: u16,
+    scid: i32,
+    max_size: i32,
+    max_fps: i32,
+    bit_rate: i32,
+) -> std::io::Result<(i32, i32)> {
     if jar.len() < 100_000 {
         return Err(fail("scrcpy-server.jar не загружен в assets (сборка без него)"));
     }
@@ -233,8 +250,8 @@ fn start_impl(jar: &[u8], port: u16, scid: i32) -> std::io::Result<(i32, i32)> {
     let cmd = format!(
         "CLASSPATH={SERVER_PATH} app_process / com.genymobile.scrcpy.Server {SERVER_VERSION} \
          scid={scid:08x} log_level=info audio=false control=true tunnel_forward=true \
-         cleanup=false max_size=1600 max_fps=60 video_bit_rate=24000000 video_codec=h264 \
-         stay_awake=true"
+         cleanup=false max_size={max_size} max_fps={max_fps} \
+         video_bit_rate={bit_rate} video_codec=h264 stay_awake=true"
     );
     let mut shell_sock = shell(&serial, &cmd)?;
     thread::spawn(move || {
@@ -247,24 +264,7 @@ fn start_impl(jar: &[u8], port: u16, scid: i32) -> std::io::Result<(i32, i32)> {
     });
 
     let mut video = open_video(port, Duration::from_secs(15))?;
-
-    let control = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(s) => {
-                    s.set_nodelay(true)?;
-                    break s;
-                }
-                Err(e) => {
-                    if Instant::now() > deadline {
-                        return Err(fail(format!("control socket не открылся: {e}")));
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-    };
+    let control = connect_control(port)?;
 
     let mut name = [0u8; 64];
     read_exact_timeout(&mut video, &mut name, 10)?;
@@ -288,6 +288,9 @@ pub extern "system" fn Java_dev_pmirror_Core_startNative<'local>(
     jar: JByteArray<'local>,
     port: jint,
     scid: jint,
+    max_size: jint,
+    max_fps: jint,
+    bit_rate: jint,
 ) -> jintArray {
     let bytes = match env.convert_byte_array(&jar) {
         Ok(b) => b,
@@ -296,7 +299,7 @@ pub extern "system" fn Java_dev_pmirror_Core_startNative<'local>(
             return std::ptr::null_mut();
         }
     };
-    match start_impl(&bytes, port as u16, scid) {
+    match start_impl(&bytes, port as u16, scid, max_size, max_fps, bit_rate) {
         Ok((video_fd, control_fd)) => match env.new_int_array(2) {
             Ok(arr) => {
                 if env.set_int_array_region(&arr, 0, &[video_fd, control_fd]).is_err() {
