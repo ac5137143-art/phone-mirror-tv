@@ -1,0 +1,17 @@
+[package]
+name = "pmirror_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "pmirror_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1
