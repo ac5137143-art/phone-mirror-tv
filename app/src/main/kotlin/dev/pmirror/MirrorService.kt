@@ -53,17 +53,6 @@ class MirrorService : Service() {
         private const val TAG = "pmirror"
         private const val HEADER_TIMEOUT_MS = 6000L
         private const val MENU_SIZE = 44
-
-        /** ЙЦУКЕН: латинская клавиша → кириллица (позиция на клавиатуре). */
-        private val RU_LAYOUT: Map<Char, Char> = mapOf(
-            'q' to 'й', 'w' to 'ц', 'e' to 'у', 'r' to 'к', 't' to 'е', 'y' to 'н',
-            'u' to 'г', 'i' to 'ш', 'o' to 'щ', 'p' to 'з', '[' to 'х', ']' to 'ъ',
-            'a' to 'ф', 's' to 'ы', 'd' to 'в', 'f' to 'а', 'g' to 'п', 'h' to 'р',
-            'j' to 'о', 'k' to 'л', 'l' to 'д', ';' to 'ж', '\'' to 'э',
-            'z' to 'я', 'x' to 'ч', 'c' to 'с', 'v' to 'м', 'b' to 'и', 'n' to 'т',
-            'm' to 'ь', ',' to 'б', '.' to 'ю', '`' to 'ё', '/' to '.', '&' to '?',
-            '@' to '"', '#' to '№', '$' to ';', '^' to ':', ':' to 'Ж', '"' to 'Э'
-        )
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -203,7 +192,6 @@ class MirrorService : Service() {
         root.addView(handle, handleParams)
         handle.setOnTouchListener { _, event -> onResizeTouch(event) }
 
-        // всегда видимая кнопка меню — её не убрать с экрана никакими действиями
         val menu = TextView(this).apply {
             text = "\u2261"
             textSize = 22f
@@ -366,7 +354,6 @@ class MirrorService : Service() {
                     return true
                 }
                 if (screenOff) {
-                    // экран телефона погашен — первое касание просто включает его
                     c.screenPower(2)
                     screenOff = false
                     log("экран телефона включён")
@@ -429,21 +416,19 @@ class MirrorService : Service() {
         }
 
         val uni = event.getUnicodeChar(event.metaState)
-        if (uni >= 32) {
-            // печатаемый символ → INJECT_TEXT (так работает и кириллица)
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                var ch = uni.toChar()
-                if (ruLayout) {
-                    val lower = ch.lowercaseChar()
-                    val mapped = RU_LAYOUT[lower]
-                    if (mapped != null) ch = if (ch.isUpperCase()) mapped.uppercaseChar() else mapped
-                }
-                c.text(ch.toString())
-            }
-            return true
-        }
+        val ch: Char? = if (uni >= 32) Typing.translate(uni.toChar(), ruLayout) else null
+        val viaClipboard = ch != null && Typing.needsClipboard(ch)
 
-        c.key(event.action, event.keyCode, event.repeatCount, event.metaState)
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (viaClipboard) {
+                // кириллицу нельзя послать кодом клавиши — вставляем через буфер
+                c.clipboard(ch.toString())
+            } else {
+                c.key(0, event.keyCode, event.repeatCount, event.metaState)
+            }
+        } else if (!viaClipboard) {
+            c.key(1, event.keyCode, event.repeatCount, event.metaState)
+        }
         return true
     }
 
