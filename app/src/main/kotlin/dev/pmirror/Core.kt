@@ -1,7 +1,6 @@
 package dev.pmirror
 
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.view.Surface
 import java.io.InputStream
@@ -41,7 +40,7 @@ object Adb {
 
     /**
      * Обычный uid не имеет доступа к /dev/bus/usb, поэтому adb-сервер обязан быть
-     * root'овым. Тут же подбираем TMPDIR: без него adb падает на /tmp/adb.0.log.
+     * root'овым. TMPDIR обязателен: без него adb падает на /tmp/adb.0.log.
      */
     fun ensureServer(): String {
         if (ping()) return "adb уже слушает 5037"
@@ -205,7 +204,6 @@ class Player(private val input: InputStream, private val surface: Surface) {
             while (running) {
                 readFully(hdr)
                 if ((hdr[0].toInt() and 0x80) != 0) {
-                    // session packet: смена размера кадра
                     val b = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
                     val w = b.getInt(4)
                     val h = b.getInt(8)
@@ -215,7 +213,7 @@ class Player(private val input: InputStream, private val surface: Surface) {
                 val b = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
                 val ptsFlags = b.getLong(0)
                 val size = b.getInt(8)
-                if (size <= 0 || size > 8 shl 20) throw java.io.IOException("подозрительный размер пакета $size")
+                if (size <= 0 || size > (8 shl 20)) throw java.io.IOException("подозрительный размер пакета $size")
                 val config = (ptsFlags and (1L shl 62)) != 0L
                 val key = (ptsFlags and (1L shl 61)) != 0L
                 val pts = ptsFlags and 0x1FFFFFFFFFFFFFFFL
@@ -232,10 +230,10 @@ class Player(private val input: InputStream, private val surface: Surface) {
 
     private fun recreate(w: Int, h: Int) {
         releaseCodec()
-        val fmt = MediaFormat.createVideoFormat(MediaCodecInfo.CodecCapabilities.MIME_VIDEO_AVC, w, h)
-        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1 shl 20)
-        val c = MediaCodec.createDecoderByType(MediaCodecInfo.CodecCapabilities.MIME_VIDEO_AVC)
-        c.configure(fmt, surface, null, 0)
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1 shl 20)
+        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        c.configure(format, surface, null, 0)
         c.start()
         codec = c
         width = w
