@@ -3,6 +3,7 @@ package dev.pmirror
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Process
 import android.view.Surface
 import java.io.InputStream
 import java.io.OutputStream
@@ -16,9 +17,8 @@ class Core {
         const val SERVER_VERSION = "5.1"
         const val PORT = 27183
 
-        const val KEYCODE_BACK = 4
         const val KEYCODE_HOME = 3
-        const val KEYCODE_APP_SWITCH = 187
+        const val KEYCODE_BACK = 4
 
         @JvmStatic
         private external fun startNative(
@@ -31,7 +31,6 @@ class Core {
             System.loadLibrary("pmirror_core")
         }
 
-        /** @return intArrayOf(videoFd, controlFd) */
         fun start(jar: ByteArray, scid: Int, maxSize: Int, maxFps: Int, bitRate: Int): IntArray =
             startNative(jar, PORT, scid, maxSize, maxFps, bitRate)
                 ?: error("adb: " + lastErrorNative())
@@ -48,10 +47,6 @@ object Adb {
         false
     }
 
-    /**
-     * Обычный uid не имеет доступа к /dev/bus/usb, поэтому adb-сервер обязан быть
-     * root'овым. TMPDIR обязателен: без него adb падает на /tmp/adb.0.log.
-     */
     fun ensureServer(): String {
         if (ping()) return "adb уже слушает 5037"
         for (bin in listOf(TERMUX_ADB, "adb")) {
@@ -78,10 +73,7 @@ object Adb {
     }
 }
 
-/**
- * Control-сообщения scrcpy. ВАЖНО: все многобайтные поля — BIG-ENDIAN
- * (сервер читает обычным ByteBuffer, значение по умолчанию BIG_ENDIAN).
- */
+/** Control-сообщения scrcpy — все многобайтные поля BIG-ENDIAN. */
 class ControlWriter(private val out: OutputStream) {
     private val buf = ByteBuffer.allocate(64).order(ByteOrder.BIG_ENDIAN)
 
@@ -160,7 +152,7 @@ class ControlWriter(private val out: OutputStream) {
     }
 }
 
-/** Приём видеопотока и подача его в аппаратный H.264 декодер. */
+/** Приём видеопотока и подача в аппаратный H.264 декодер (минимум лишнего). */
 class Player(private val input: InputStream, private val surface: Surface) {
 
     @Volatile private var running = true
@@ -169,6 +161,7 @@ class Player(private val input: InputStream, private val surface: Surface) {
     private val info = MediaCodec.BufferInfo()
     private var frames = 0
     private var windowStart = 0L
+    private var payload = ByteArray(0)
 
     var width = 0
         private set
@@ -201,10 +194,10 @@ class Player(private val input: InputStream, private val surface: Surface) {
         runCatching { c.release() }
     }
 
-    private fun readFully(b: ByteArray) {
+    private fun read(buf: ByteArray, len: Int) {
         var off = 0
-        while (off < b.size) {
-            val n = input.read(b, off, b.size - off)
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
             if (n < 0) throw java.io.EOFException("видеопоток закрыт")
             off += n
         }
@@ -212,9 +205,11 @@ class Player(private val input: InputStream, private val surface: Surface) {
 
     private fun loop() {
         try {
+            // видео-поток важнее всего остального — иначе на 4 ядрах растёт задержка
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val hdr = ByteArray(12)
             while (running) {
-                readFully(hdr)
+                read(hdr, 12)
                 if ((hdr[0].toInt() and 0x80) != 0) {
                     val b = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
                     val w = b.getInt(4)
@@ -228,12 +223,11 @@ class Player(private val input: InputStream, private val surface: Surface) {
                 if (size <= 0 || size > (8 shl 20)) {
                     throw java.io.IOException("подозрительный размер пакета $size")
                 }
+                if (payload.size < size) payload = ByteArray(size)
+                read(payload, size)
                 val config = (ptsFlags and (1L shl 62)) != 0L
                 val key = (ptsFlags and (1L shl 61)) != 0L
-                val pts = ptsFlags and 0x1FFFFFFFFFFFFFFFL
-                val payload = ByteArray(size)
-                readFully(payload)
-                feed(payload, pts, config, key)
+                feed(payload, size, ptsFlags and 0x1FFFFFFFFFFFFFFFL, config, key)
             }
         } catch (t: Throwable) {
             if (running) onInfo?.invoke("видео остановилось: $t")
@@ -245,7 +239,7 @@ class Player(private val input: InputStream, private val surface: Surface) {
     private fun recreate(w: Int, h: Int) {
         releaseCodec()
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1 shl 20)
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 256 * 1024)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
             runCatching { format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60) }
@@ -261,24 +255,26 @@ class Player(private val input: InputStream, private val surface: Surface) {
         onInfo?.invoke("кадр " + w + "x" + h)
     }
 
-    private fun feed(data: ByteArray, pts: Long, config: Boolean, key: Boolean) {
+    private fun feed(data: ByteArray, size: Int, pts: Long, config: Boolean, key: Boolean) {
         val c = codec ?: return
         var index = -1
         var tries = 0
-        while (index < 0 && tries < 400) {
-            index = c.dequeueInputBuffer(2000)
+        while (index < 0 && tries < 5) {
+            index = c.dequeueInputBuffer(8000)
             tries++
         }
         if (index >= 0) {
-            val ib = c.getInputBuffer(index) ?: return
-            ib.clear()
-            ib.put(data)
-            val flags = when {
-                config -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                key -> MediaCodec.BUFFER_FLAG_KEY_FRAME
-                else -> 0
+            val ib = c.getInputBuffer(index)
+            if (ib != null) {
+                ib.clear()
+                ib.put(data, 0, size)
+                val flags = when {
+                    config -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    key -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    else -> 0
+                }
+                c.queueInputBuffer(index, 0, size, if (config) 0L else pts, flags)
             }
-            c.queueInputBuffer(index, 0, ib.position(), if (config) 0L else pts, flags)
         }
         drain()
     }
@@ -290,7 +286,7 @@ class Player(private val input: InputStream, private val surface: Surface) {
             if (index >= 0) {
                 c.releaseOutputBuffer(index, true)
                 frames++
-                if (frames % 180 == 0) {
+                if (frames % 240 == 0) {
                     val ms = System.currentTimeMillis() - windowStart
                     val fps = if (ms > 0) frames * 1000L / ms else 0L
                     onInfo?.invoke("поток идёт: " + fps + " fps, " + width + "x" + height)
