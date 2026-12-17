@@ -141,13 +141,16 @@ class ControlWriter(private val out: OutputStream) {
     }
 }
 
-/** Приём видеопотока и подача его в аппаратный H.264 декодер. */
+/**
+ * Приём видеопотока и подача его в аппаратный H.264 декодер.
+ * Rust уже съел 1 пустой байт, 64 байта имени и "h264"; здесь — только пакеты:
+ * 12-байтный заголовок (big-endian: флаги+PTS, размер) и payload с готовым Annex-B.
+ */
 class Player(private val input: InputStream, private val surface: Surface) {
 
     @Volatile private var running = true
     private var codec: MediaCodec? = null
     private var thread: Thread? = null
-    private val startCode = byteArrayOf(0, 0, 0, 1)
     private val info = MediaCodec.BufferInfo()
 
     var width = 0
@@ -199,11 +202,11 @@ class Player(private val input: InputStream, private val surface: Surface) {
 
     private fun loop() {
         try {
-            readFully(ByteArray(4)) // codec id: "h264"
             val hdr = ByteArray(12)
             while (running) {
                 readFully(hdr)
                 if ((hdr[0].toInt() and 0x80) != 0) {
+                    // session packet: 0x80 00 00 0R + width + height
                     val b = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
                     val w = b.getInt(4)
                     val h = b.getInt(8)
@@ -213,7 +216,9 @@ class Player(private val input: InputStream, private val surface: Surface) {
                 val b = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
                 val ptsFlags = b.getLong(0)
                 val size = b.getInt(8)
-                if (size <= 0 || size > (8 shl 20)) throw java.io.IOException("подозрительный размер пакета $size")
+                if (size <= 0 || size > (8 shl 20)) {
+                    throw java.io.IOException("подозрительный размер пакета $size")
+                }
                 val config = (ptsFlags and (1L shl 62)) != 0L
                 val key = (ptsFlags and (1L shl 61)) != 0L
                 val pts = ptsFlags and 0x1FFFFFFFFFFFFFFFL
@@ -252,8 +257,7 @@ class Player(private val input: InputStream, private val surface: Surface) {
         if (index >= 0) {
             val ib = c.getInputBuffer(index) ?: return
             ib.clear()
-            if (!config) ib.put(startCode)
-            ib.put(data)
+            ib.put(data) // payload уже содержит Annex-B start code
             val flags = when {
                 config -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
                 key -> MediaCodec.BUFFER_FLAG_KEY_FRAME
