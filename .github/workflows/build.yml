@@ -1,0 +1,176 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  JAVA_VERSION: '17'
+  GRADLE_VERSION: '8.14.6'
+  BUILD_TOOLS: '35.0.0'
+  NDK_VERSION: '27.3.13750724'
+  CARGO_NDK_VERSION: '4.1.2'
+  RUST_TARGET: armv7-linux-androideabi
+  SCRCPY_VERSION: '5.1'
+  RELEASE_TAG: latest
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Android SDK and NDK
+        run: |
+          set -euo pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;${BUILD_TOOLS}" "ndk;${NDK_VERSION}"
+          test -d "$ANDROID_HOME/ndk/${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Restore cargo-ndk
+        id: ndkcache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}
+
+      - name: Install cargo-ndk
+        if: steps.ndkcache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked
+
+      - name: Save cargo-ndk
+        if: steps.ndkcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}-${{ runner.os }}
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Build Rust core (armeabi-v7a)
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup target add "$RUST_TARGET"
+          rustc --version
+          cargo ndk -t armeabi-v7a --platform 21 -o ../app/src/main/jniLibs build --release
+          ls -l ../app/src/main/jniLibs/armeabi-v7a
+
+      - name: Verify native lib
+        run: |
+          set -euo pipefail
+          RE="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          SO=app/src/main/jniLibs/armeabi-v7a/libpmirror_core.so
+          test -f "$SO"
+          "$RE" -h "$SO" | head -n 6
+          NEEDED="$("$RE" -d "$SO" | awk '/NEEDED/{print $NF}' | tr -d '[]')"
+          echo "$NEEDED"
+          for l in $NEEDED; do
+            case "$l" in
+              libc.so|libm.so|libdl.so|liblog.so|libunwind.so) ;;
+              *) echo "::error::неразрешённая зависимость: $l"; exit 1 ;;
+            esac
+          done
+
+      - name: Fetch scrcpy-server
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets
+          curl -fsSL -o app/src/main/assets/scrcpy-server.jar \
+            "https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}"
+          ls -l app/src/main/assets/scrcpy-server.jar
+          sha256sum app/src/main/assets/scrcpy-server.jar
+
+      - name: Signing key (self-bootstrapping, публичный репо)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY_PW: pmirror-2026-public
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/release.jks"
+          B64="$RUNNER_TEMP/dev.b64"
+          if curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/keystore/dev.jks.b64" -o "$B64"; then
+            echo "signing key: из репозитория"
+          else
+            echo "signing key: генерирую и коммичу"
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias pmirror \
+              -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass "$KEY_PW" -keypass "$KEY_PW" -dname "CN=phone-mirror-tv"
+            base64 -w0 "$KS" > "$B64"
+            gh api --method PUT "repos/${{ github.repository }}/contents/keystore/dev.jks.b64" \
+              -f message="keystore: bootstrap signing key" \
+              -f content="$(base64 -w0 "$B64")" \
+              -f branch=main > /dev/null || echo "::warning::не удалось закоммитить ключ (следующий прогон сгенерирует новый)"
+          fi
+          base64 -d "$B64" > "$KS"
+          keytool -list -keystore "$KS" -storepass "$KEY_PW" | head -n 3
+          echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build APK
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/${BUILD_TOOLS}"
+          APK=app/build/outputs/apk/release/app-release.apk
+          ls -l "$APK"
+          unzip -l "$APK" | grep -E "lib/|scrcpy-server"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | head -n 8
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp app/build/outputs/apk/release/app-release.apk phone-mirror.apk
+          NOTES="build #${GITHUB_RUN_NUMBER}, commit ${GITHUB_SHA::7}"
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --notes "$NOTES"
+          else
+            gh release create "$RELEASE_TAG" --title "phone-mirror (rolling)" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi
+          gh release upload "$RELEASE_TAG" phone-mirror.apk --clobber
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: phone-mirror-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          retention-days: 14
