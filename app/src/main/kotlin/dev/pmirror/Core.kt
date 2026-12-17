@@ -152,6 +152,8 @@ class Player(private val input: InputStream, private val surface: Surface) {
     private var codec: MediaCodec? = null
     private var thread: Thread? = null
     private val info = MediaCodec.BufferInfo()
+    private var frames = 0
+    private var windowStart = 0L
 
     var width = 0
         private set
@@ -160,6 +162,7 @@ class Player(private val input: InputStream, private val surface: Surface) {
     var onInfo: ((String) -> Unit)? = null
 
     fun start() {
+        windowStart = System.currentTimeMillis()
         thread = Thread({ loop() }, "pmirror-video").also {
             it.isDaemon = true
             it.start()
@@ -243,6 +246,8 @@ class Player(private val input: InputStream, private val surface: Surface) {
         codec = c
         width = w
         height = h
+        frames = 0
+        windowStart = System.currentTimeMillis()
         onInfo?.invoke("кадр " + w + "x" + h)
     }
 
@@ -274,6 +279,12 @@ class Player(private val input: InputStream, private val surface: Surface) {
             val index = c.dequeueOutputBuffer(info, 0)
             if (index >= 0) {
                 c.releaseOutputBuffer(index, true)
+                frames++
+                if (frames == 30) {
+                    val ms = System.currentTimeMillis() - windowStart
+                    val fps = if (ms > 0) 30 * 1000 / ms else 0
+                    onInfo?.invoke("поток идёт, ~$fps fps, " + width + "x" + height)
+                }
             } else {
                 break
             }
