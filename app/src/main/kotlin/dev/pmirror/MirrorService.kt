@@ -14,17 +14,21 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import kotlin.math.roundToInt
 
 class MirrorService : Service() {
 
@@ -46,12 +50,15 @@ class MirrorService : Service() {
         private const val CHANNEL = "pmirror"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "pmirror"
+        private const val HEADER_TIMEOUT_MS = 6000L
     }
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private lateinit var prefs: SharedPreferences
-    private var overlay: LinearLayout? = null
+    private var overlay: FrameLayout? = null
+    private var header: LinearLayout? = null
+    private var menuButton: TextView? = null
     private var params: WindowManager.LayoutParams? = null
     private var surfaceView: SurfaceView? = null
     private var status: TextView? = null
@@ -69,6 +76,8 @@ class MirrorService : Service() {
     private var baseY = 0
     private var touchX = 0f
     private var touchY = 0f
+
+    private val hideHeader = Runnable { setHeaderVisible(false) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -98,6 +107,7 @@ class MirrorService : Service() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(hideHeader)
         stopPipeline()
         overlay?.let { runCatching { wm.removeView(it) } }
         overlay = null
@@ -125,14 +135,15 @@ class MirrorService : Service() {
         startForeground(NOTIFICATION_ID, notification)
     }
 
-    private fun glyphButton(glyph: String, action: () -> Unit): TextView =
+    private fun chip(text: String, size: Int, action: () -> Unit): TextView =
         TextView(this).apply {
-            text = glyph
-            textSize = 16f
+            this.text = text
+            textSize = 14f
             setTextColor(Color.WHITE)
-            setPadding(20, 6, 20, 6)
+            setPadding(14, 4, 14, 4)
             isClickable = true
             setOnClickListener { action() }
+            layoutParams = FrameLayout.LayoutParams(size, size)
         }
 
     private fun buildOverlay() {
@@ -143,39 +154,17 @@ class MirrorService : Service() {
         else
             WindowManager.LayoutParams.TYPE_PHONE
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xF0121212.toInt())
-            setPadding(8, 8, 8, 8)
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(0xF0000000.toInt())
             isFocusable = true
             isFocusableInTouchMode = true
             setOnKeyListener { _, _, event -> onKey(event) }
         }
 
-        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        status = TextView(this).apply {
-            text = "подключаюсь…"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setPadding(8, 6, 8, 6)
-        }
-        header.addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        kbButton = glyphButton("\u2328") { toggleKeyboard() }
-        header.addView(kbButton)
-        header.addView(glyphButton("\u26F6") { toggleFullscreen() })
-        header.addView(glyphButton("\u23FB") { toggleScreenOff() })
-        header.addView(glyphButton("\u2715") { stopSelf() })
-        root.addView(
-            header,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-
+        // видео на всю площадь окна — шапка больше не отнимает высоту
         val sv = SurfaceView(this)
         surfaceView = sv
-        root.addView(sv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(sv, FrameLayout.LayoutParams(MATCH, MATCH))
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 startPipeline()
@@ -186,18 +175,61 @@ class MirrorService : Service() {
             override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
         })
         sv.setOnTouchListener { _, event -> onVideoTouch(event) }
+        sv.setOnGenericMotionListener { _, event -> onGenericMotion(event) }
 
+        // ручка ресайза
         val handle = TextView(this).apply {
             text = "\u25E2"
-            textSize = 18f
+            textSize = 16f
             setTextColor(Color.WHITE)
+            setBackgroundColor(0x88101010.toInt())
             gravity = Gravity.CENTER
         }
-        val handleParams = LinearLayout.LayoutParams(56, 56)
-        handleParams.gravity = Gravity.END
+        val handleParams = FrameLayout.LayoutParams(52, 52, Gravity.BOTTOM or Gravity.END)
+        handleParams.setMargins(0, 0, 4, 4)
         root.addView(handle, handleParams)
         handle.setOnTouchListener { _, event -> onResizeTouch(event) }
-        header.setOnTouchListener { _, event -> onDragTouch(event) }
+
+        // плавающая шапка
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(0xCC101010.toInt())
+            setPadding(4, 2, 4, 2)
+        }
+        status = TextView(this).apply {
+            text = "подключаюсь…"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(6, 2, 6, 2)
+        }
+        hdr.addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        kbButton = chip("\u2328", 40) { toggleKeyboard() }
+        hdr.addView(kbButton)
+        hdr.addView(chip("\u26F6", 40) { toggleFullscreen() })
+        hdr.addView(chip("\u23FB", 40) { toggleScreenOff() })
+        hdr.addView(chip("\u2715", 40) { stopSelf() })
+        hdr.setOnTouchListener { _, event -> onDragTouch(event) }
+        val hdrParams = FrameLayout.LayoutParams(MATCH, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+        root.addView(hdr, hdrParams)
+        header = hdr
+
+        // кнопка вызова меню (видна, когда шапка спрятана)
+        val menu = TextView(this).apply {
+            text = "\u2261"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0x88101010.toInt())
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { setHeaderVisible(true) }
+        }
+        val menuParams = FrameLayout.LayoutParams(40, 40, Gravity.TOP or Gravity.END)
+        menuParams.setMargins(0, 4, 4, 0)
+        root.addView(menu, menuParams)
+        menuButton = menu
 
         val savedW = prefs.getInt(K_WIN_W, (dm.widthPixels * 0.35f).toInt())
         val savedH = prefs.getInt(K_WIN_H, (dm.heightPixels * 0.75f).toInt())
@@ -220,7 +252,14 @@ class MirrorService : Service() {
         wm.addView(root, p)
         overlay = root
 
-        if (prefs.getBoolean(K_FULLSCREEN, false)) toggleFullscreen()
+        if (prefs.getBoolean(K_FULLSCREEN, false)) toggleFullscreen() else setHeaderVisible(true)
+    }
+
+    private fun setHeaderVisible(visible: Boolean) {
+        header?.visibility = if (visible) View.VISIBLE else View.GONE
+        menuButton?.visibility = if (visible) View.GONE else View.VISIBLE
+        main.removeCallbacks(hideHeader)
+        if (visible) main.postDelayed(hideHeader, HEADER_TIMEOUT_MS)
     }
 
     private fun saveGeometry() {
@@ -236,6 +275,7 @@ class MirrorService : Service() {
 
     private fun onDragTouch(event: MotionEvent): Boolean {
         val p = params ?: return false
+        setHeaderVisible(true)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 baseX = p.x
@@ -257,6 +297,7 @@ class MirrorService : Service() {
 
     private fun onResizeTouch(event: MotionEvent): Boolean {
         val p = params ?: return false
+        setHeaderVisible(true)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 baseX = p.width
@@ -266,8 +307,8 @@ class MirrorService : Service() {
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!fullscreen) {
-                    p.width = (baseX + (event.rawX - touchX)).toInt().coerceAtLeast(200)
-                    p.height = (baseY + (event.rawY - touchY)).toInt().coerceAtLeast(160)
+                    p.width = (baseX + (event.rawX - touchX)).toInt().coerceAtLeast(220)
+                    p.height = (baseY + (event.rawY - touchY)).toInt().coerceAtLeast(180)
                     updateLayout()
                 }
             }
@@ -282,24 +323,61 @@ class MirrorService : Service() {
         runCatching { wm.updateViewLayout(view, p) }
     }
 
-    private fun onVideoTouch(event: MotionEvent): Boolean {
-        val c = control ?: return true
-        val vw = surfaceView?.width ?: return true
-        val vh = surfaceView?.height ?: return true
-        if (vw <= 0 || vh <= 0) return true
+    private fun videoSize(): IntArray {
         val tw = player?.width?.takeIf { it > 0 } ?: 720
         val th = player?.height?.takeIf { it > 0 } ?: 1600
+        return intArrayOf(tw, th)
+    }
+
+    private fun toDevice(event: MotionEvent, tw: Int, th: Int): IntArray {
+        val vw = surfaceView?.width ?: 0
+        val vh = surfaceView?.height ?: 0
+        if (vw <= 0 || vh <= 0) return intArrayOf(0, 0)
         val x = (event.x / vw * tw).toInt().coerceIn(0, tw - 1)
         val y = (event.y / vh * th).toInt().coerceIn(0, th - 1)
+        return intArrayOf(x, y)
+    }
+
+    /** Мышь по видео = палец на телефоне: клик, перетаскивание (свайп), правая = Назад, средняя = Домой. */
+    private fun onVideoTouch(event: MotionEvent): Boolean {
+        val c = control ?: return true
+        val (tw, th) = videoSize().let { it[0] to it[1] }
+        val pos = toDevice(event, tw, th)
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> c.touch(0, 0, x, y, tw, th, 0xFFFF, 1, 1)
-            MotionEvent.ACTION_MOVE -> c.touch(2, 0, x, y, tw, th, 0xFFFF, 0, 1)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> c.touch(1, 0, x, y, tw, th, 0, 0, 0)
+            MotionEvent.ACTION_DOWN -> {
+                if (event.buttonState and MotionEvent.BUTTON_SECONDARY != 0) {
+                    c.tapKey(Core.KEYCODE_BACK)
+                    return true
+                }
+                if (event.buttonState and MotionEvent.BUTTON_TERTIARY != 0) {
+                    c.tapKey(Core.KEYCODE_HOME)
+                    return true
+                }
+                c.touch(0, 0, pos[0], pos[1], tw, th, 0xFFFF, 1, 1)
+            }
+            MotionEvent.ACTION_MOVE -> c.touch(2, 0, pos[0], pos[1], tw, th, 0xFFFF, 0, 1)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> c.touch(1, 0, pos[0], pos[1], tw, th, 0, 0, 0)
         }
         return true
     }
 
-    /** Одна кнопка: клавиатура/мышь уходят в телефон или возвращаются к приставке. */
+    /** Колесо мыши = прокрутка на телефоне. */
+    private fun onGenericMotion(event: MotionEvent): Boolean {
+        val c = control ?: return false
+        if (event.actionMasked != MotionEvent.ACTION_SCROLL) return false
+        val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        if (v == 0f && h == 0f) return false
+        val size = videoSize()
+        val pos = toDevice(event, size[0], size[1])
+        c.scroll(
+            pos[0], pos[1], size[0], size[1],
+            -h.roundToInt(), -v.roundToInt(), 0
+        )
+        return true
+    }
+
+    /** Одна кнопка: клавиатура/пульт уходят в телефон или возвращаются к приставке. */
     private fun toggleKeyboard() {
         val p = params ?: return
         kbToPhone = !kbToPhone
@@ -311,7 +389,8 @@ class MirrorService : Service() {
         val root = overlay
         if (kbToPhone) root?.requestFocus() else root?.clearFocus()
         kbButton?.text = if (kbToPhone) "\u2328\u2192" else "\u2328"
-        log(if (kbToPhone) "клавиатура → телефон (Esc — назад к приставке)" else "клавиатура → приставка")
+        log(if (kbToPhone) "клавиатура → телефон (Esc — назад)" else "клавиатура → приставка")
+        setHeaderVisible(true)
     }
 
     private fun onKey(event: KeyEvent): Boolean {
@@ -322,6 +401,9 @@ class MirrorService : Service() {
             return true
         }
         c.key(event.action, event.keyCode, event.repeatCount, event.metaState)
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            Log.i(TAG, "клавиша " + event.keyCode + " → телефон")
+        }
         return true
     }
 
@@ -341,6 +423,7 @@ class MirrorService : Service() {
         fullscreen = !fullscreen
         updateLayout()
         if (!fullscreen) saveGeometry()
+        setHeaderVisible(true)
     }
 
     private fun toggleScreenOff() {
@@ -348,6 +431,7 @@ class MirrorService : Service() {
         screenOff = !screenOff
         c.screenPower(if (screenOff) 0 else 2)
         log(if (screenOff) "экран телефона погашен" else "экран телефона включён")
+        setHeaderVisible(true)
     }
 
     private fun log(message: String) {
@@ -368,7 +452,7 @@ class MirrorService : Service() {
                 val maxSize = prefs.getInt(K_MAX_SIZE, 1600)
                 val maxFps = prefs.getInt(K_MAX_FPS, 60)
                 val bitRate = prefs.getInt(K_BITRATE, 24000000)
-                log("scrcpy-server $maxSize / $maxFps fps / " + (bitRate / 1000000) + " Мбит")
+                log("scrcpy $maxSize · $maxFps fps · " + (bitRate / 1000000) + " Мбит")
                 val fds = Core.start(jar, scid, maxSize, maxFps, bitRate)
                 val vp = ParcelFileDescriptor.adoptFd(fds[0])
                 val cp = ParcelFileDescriptor.adoptFd(fds[1])
@@ -410,4 +494,6 @@ class MirrorService : Service() {
         videoPfd = null
         ctrlPfd = null
     }
+
+    private val MATCH = FrameLayout.LayoutParams.MATCH_PARENT
 }
