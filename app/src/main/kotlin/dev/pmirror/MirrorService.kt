@@ -53,6 +53,7 @@ class MirrorService : Service() {
         private const val TAG = "pmirror"
         private const val HEADER_TIMEOUT_MS = 6000L
         private const val MENU_SIZE = 44
+        private const val RETRY_MS = 4000L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -76,6 +77,7 @@ class MirrorService : Service() {
     private var kbToPhone = false
     private var ruLayout = false
     private var connecting = false
+    private var retryScheduled = false
     private var baseX = 0
     private var baseY = 0
     private var touchX = 0f
@@ -89,7 +91,7 @@ class MirrorService : Service() {
         super.onCreate()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        // Всегда стартуем в ENG: в РУС буквы идут вставкой через буфер и игры не работают.
+        // Всегда ENG на старте: в РУС буквы идут вставкой и игры не работают
         ruLayout = false
         prefs.edit().putBoolean(K_LAYOUT_RU, false).apply()
         foregroundNotice()
@@ -149,7 +151,6 @@ class MirrorService : Service() {
             setTextColor(Color.WHITE)
             setPadding(10, 4, 10, 4)
             isClickable = true
-            // важно: не фокусируемые, иначе Enter/Space в игре будут «нажимать» наши кнопки
             isFocusable = false
             isFocusableInTouchMode = false
             setOnClickListener { action() }
@@ -479,18 +480,29 @@ class MirrorService : Service() {
         main.post { status?.text = message }
     }
 
+    /** Автопереподключение: телефон выдернули/заблокировали — сами вернёмся, когда он появится. */
+    private fun scheduleRetry() {
+        if (retryScheduled) return
+        retryScheduled = true
+        main.postDelayed({
+            retryScheduled = false
+            if (overlay != null && player == null && !connecting) {
+                startPipeline()
+            }
+        }, RETRY_MS)
+    }
+
     private fun startPipeline() {
         if (player != null || connecting) return
         connecting = true
         Thread {
             try {
-                log(Adb.ensureServer())
+                Adb.ensureServer()
                 val jar = assets.open("scrcpy-server.jar").use { it.readBytes() }
                 val scid = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
                 val maxSize = prefs.getInt(K_MAX_SIZE, 1600)
                 val maxFps = prefs.getInt(K_MAX_FPS, 60)
                 val bitRate = prefs.getInt(K_BITRATE, 24000000)
-                log("scrcpy $maxSize · $maxFps fps · " + (bitRate / 1000000) + " Мбит")
                 val fds = Core.start(jar, scid, maxSize, maxFps, bitRate)
                 val vp = ParcelFileDescriptor.adoptFd(fds[0])
                 val cp = ParcelFileDescriptor.adoptFd(fds[1])
@@ -504,9 +516,18 @@ class MirrorService : Service() {
                     log("нет SurfaceView")
                 } else {
                     val pl = Player(vin, surface)
-                    pl.onInfo = { message -> log(message) }
+                    pl.onInfo = { message ->
+                        log(message)
+                        if (message.startsWith("видео остановилось")) {
+                            main.post {
+                                stopPipeline()
+                                scheduleRetry()
+                            }
+                        }
+                    }
                     player = pl
                     pl.start()
+                    log("scrcpy $maxSize · $maxFps fps · " + (bitRate / 1000000) + " Мбит")
                     if (prefs.getBoolean(K_SCREEN_OFF, false)) {
                         control?.screenPower(0)
                         screenOff = true
@@ -514,7 +535,8 @@ class MirrorService : Service() {
                     }
                 }
             } catch (t: Throwable) {
-                log("ошибка: " + (t.message ?: t.toString()))
+                log(if (player != null) "ошибка: " + t.message else "телефон не подключён — жду")
+                scheduleRetry()
             } finally {
                 connecting = false
             }
