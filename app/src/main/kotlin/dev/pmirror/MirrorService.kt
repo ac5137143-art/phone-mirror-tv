@@ -89,7 +89,9 @@ class MirrorService : Service() {
         super.onCreate()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        ruLayout = prefs.getBoolean(K_LAYOUT_RU, false)
+        // Всегда стартуем в ENG: в РУС буквы идут вставкой через буфер и игры не работают.
+        ruLayout = false
+        prefs.edit().putBoolean(K_LAYOUT_RU, false).apply()
         foregroundNotice()
     }
 
@@ -147,6 +149,9 @@ class MirrorService : Service() {
             setTextColor(Color.WHITE)
             setPadding(10, 4, 10, 4)
             isClickable = true
+            // важно: не фокусируемые, иначе Enter/Space в игре будут «нажимать» наши кнопки
+            isFocusable = false
+            isFocusableInTouchMode = false
             setOnClickListener { action() }
         }
 
@@ -167,6 +172,7 @@ class MirrorService : Service() {
 
         val sv = SurfaceView(this)
         surfaceView = sv
+        sv.isFocusable = false
         root.addView(sv, FrameLayout.LayoutParams(MATCH, MATCH))
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -186,6 +192,8 @@ class MirrorService : Service() {
             setTextColor(Color.WHITE)
             setBackgroundColor(0x88101010.toInt())
             gravity = Gravity.CENTER
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
         val handleParams = FrameLayout.LayoutParams(52, 52, Gravity.BOTTOM or Gravity.END)
         handleParams.setMargins(0, 0, 4, 4)
@@ -199,6 +207,8 @@ class MirrorService : Service() {
             setBackgroundColor(0xCC202020.toInt())
             gravity = Gravity.CENTER
             isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             setOnClickListener { setHeaderVisible(header?.visibility != View.VISIBLE) }
         }
         val menuParams = FrameLayout.LayoutParams(MENU_SIZE, MENU_SIZE, Gravity.TOP or Gravity.END)
@@ -210,6 +220,7 @@ class MirrorService : Service() {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xCC101010.toInt())
             setPadding(2, 2, 2, 2)
+            isFocusable = false
         }
         status = TextView(this).apply {
             text = "подключаюсь…"
@@ -218,6 +229,7 @@ class MirrorService : Service() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(6, 2, 6, 2)
+            isFocusable = false
         }
         hdr.addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         kbButton = chip("\u2328") { toggleKeyboard() }
@@ -399,7 +411,10 @@ class MirrorService : Service() {
         ruLayout = !ruLayout
         prefs.edit().putBoolean(K_LAYOUT_RU, ruLayout).apply()
         layoutButton?.text = if (ruLayout) "РУС" else "ENG"
-        log(if (ruLayout) "раскладка РУС (ЙЦУКЕН)" else "раскладка ENG")
+        log(
+            if (ruLayout) "РУС: буквы вставляются через буфер — для игр верни ENG"
+            else "ENG: все клавиши идут кодами (игры работают)"
+        )
         setHeaderVisible(true)
     }
 
@@ -421,10 +436,10 @@ class MirrorService : Service() {
 
         if (event.action == KeyEvent.ACTION_DOWN) {
             if (viaClipboard) {
-                // кириллицу нельзя послать кодом клавиши — вставляем через буфер
                 c.clipboard(ch.toString())
             } else {
                 c.key(0, event.keyCode, event.repeatCount, event.metaState)
+                Log.i(TAG, "key ${event.keyCode} → телефон")
             }
         } else if (!viaClipboard) {
             c.key(1, event.keyCode, event.repeatCount, event.metaState)
