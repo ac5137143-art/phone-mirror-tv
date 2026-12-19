@@ -37,7 +37,14 @@ class Core {
     }
 }
 
-/** Подъём adb-сервера от root. */
+/**
+ * Приведение adb-сервера в рабочее состояние.
+ *
+ * Грабля: после переподключения USB-кабеля или разветвителя adb-сервер на
+ * этой приставке не подхватывает новое устройство сам (нет hotplug-резолвера),
+ * хотя порт 5037 жив. Поэтому при «сервер жив, а устройств нет» его надо
+ * передёрнуть: kill-server + start-server от root.
+ */
 object Adb {
     private const val TERMUX_ADB = "/data/data/com.termux/files/usr/bin/adb"
 
@@ -47,20 +54,50 @@ object Adb {
         false
     }
 
+    private fun runAdb(args: String, bin: String): String = try {
+        val p = ProcessBuilder(
+            "su", "0", "sh", "-c",
+            "env TMPDIR=/data/local/tmp HOME=/data/local/tmp $bin $args"
+        ).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        out
+    } catch (t: Throwable) {
+        ""
+    }
+
+    private fun classify(devicesOut: String): String = when {
+        devicesOut.contains("\tdevice") -> "ok"
+        devicesOut.contains("\tunauthorized") -> "unauthorized"
+        devicesOut.contains("\toffline") -> "offline"
+        else -> "none"
+    }
+
+    /** @return человекочитаемый статус; после вызова телефон, если он есть, виден adb. */
     fun ensureServer(): String {
-        if (ping()) return "adb уже слушает 5037"
-        for (bin in listOf(TERMUX_ADB, "adb")) {
-            try {
-                ProcessBuilder(
-                    "su", "0", "sh", "-c",
-                    "env TMPDIR=/data/local/tmp HOME=/data/local/tmp $bin start-server"
-                ).start().waitFor()
-            } catch (t: Throwable) {
-                // пробуем следующий вариант
-            }
-            if (ping()) return "adb поднят от root ($bin)"
+        val firstTry = runAdb("devices", TERMUX_ADB)
+        val state = classify(firstTry)
+        if (ping() && state == "ok") return "adb видит телефон"
+        if (ping() && state == "unauthorized") return "телефон не разрешил отладку (нажми «Разрешить»)"
+
+        // порт живой, но устройство не видно → передёргиваем сервер
+        if (ping()) {
+            runAdb("kill-server", TERMUX_ADB)
+            Thread.sleep(700)
         }
-        return "adb не поднялся"
+        for (bin in listOf(TERMUX_ADB, "adb")) {
+            runAdb("start-server", bin)
+            val out = runAdb("devices", bin)
+            when (classify(out)) {
+                "ok" -> return "adb перезапущен, телефон виден"
+                "unauthorized" -> return "телефон не разрешил отладку (нажми «Разрешить»)"
+                "offline" -> return "телефон в состоянии offline — передёрни кабель"
+                else -> {
+                    // ничего не нашли — пробуем следующий бинарник
+                }
+            }
+        }
+        return if (ping()) "adb жив, но телефона не видит" else "adb не поднялся"
     }
 
     fun runSu(cmd: String): String = try {
@@ -118,7 +155,7 @@ class ControlWriter(private val out: OutputStream) {
         key(1, keycode, 0, 0)
     }
 
-    /** TEXT-сообщение понимает только символы, которые есть в Virtual.kcm (ASCII). */
+    /** TEXT понимает только ASCII (Virtual.kcm телефона). */
     @Synchronized
     fun text(text: String) {
         val bytes = text.toByteArray(Charsets.UTF_8)
